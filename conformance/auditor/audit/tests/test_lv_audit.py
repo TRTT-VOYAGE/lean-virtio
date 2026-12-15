@@ -1117,6 +1117,153 @@ def _gate_requirements() -> set[str]:
             and not i.startswith(("split.", "packed."))}
 
 
+@needs_oracle
+class UsedLenResyncTests(_AuditCase):
+    """A used element whose len exceeds the buffer's writable capacity is a device error, but
+    the completion still happened: later steps must be judged against the advanced ring
+    state, not reported as driver faults (e.g. avail_jump_beyond_queue_size)."""
+
+    def test_completion_still_applied(self):
+        recs = [self._split_hdr()]
+        for n in range(8):
+            d = n % 2
+            recs.append({"type": "split", "queue": 0, "avail_flags": 0, "avail_idx": n + 1,
+                         "used_event": 0,
+                         "descs": [{"idx": d, "addr": f"0x{0x10000 + 0x1000 * d:x}", "len": 100,
+                                    "flags": "0x0", "next": 0}],
+                         "avail_ring": [{"slot": n % 2, "head": d}], "dirty": [],
+                         # TX-style chain: device-readable only. The first four completions
+                         # report len=100 (a device error), the rest correctly report 0.
+                         "used": [{"id": d, "len": 100 if n < 4 else 0}], "irq": True})
+        _rc, res, _p = self._audit("used_len_resync.jsonl", recs, rc=1)
+        found = [(f["line"], f["actor"], f["reason"]) for f in res["findings"]]
+        self.assertEqual(found, [(n + 2, "device", "used_len_exceeds_writable_cap")
+                                 for n in range(4)])
+
+    def test_packed_completion_still_applied(self):
+        hdr = {"type": "header", "format": "lv-trace-v1", "transport": "pci",
+               "device_features": "0x500000000", "driver_features": "0x500000000",
+               "ram": [["0x0", "0x100000"]],
+               "queues": [{"index": 0, "max_size": 2, "size": 2, "desc": "0x1000",
+                           "driver": "0x2000", "device": "0x3000", "layout": "packed"}]}
+        recs = [hdr]
+        for n in range(8):
+            d = n % 2
+            # Driver wrap counter starts at 1 and flips on every lap of the 2-slot ring:
+            # AVAIL (bit 7) equals it and USED (bit 15) is its inverse.
+            flags = "0x80" if (n // 2) % 2 == 0 else "0x8000"
+            recs.append({"type": "packed", "queue": 0, "event_off_wrap": 0, "event_flags": 0,
+                         "descs": [{"slot": d, "addr": f"0x{0x10000 + 0x1000 * d:x}",
+                                    "len": 100, "id": d, "flags": flags}],
+                         "dirty": [],
+                         "used": [{"id": d, "len": 100 if n < 4 else 0}], "irq": True})
+        _rc, res, _p = self._audit("packed_used_len_resync.jsonl", recs, rc=1)
+        found = [(f["line"], f["actor"], f["reason"]) for f in res["findings"]]
+        self.assertEqual(found, [(n + 2, "device", "used_len_exceeds_writable_cap")
+                                 for n in range(4)])
+
+    @staticmethod
+    def _split_hdr():
+        return {"type": "header", "format": "lv-trace-v1", "transport": "pci",
+                "device_features": "0x100000000", "driver_features": "0x100000000",
+                "ram": [["0x0", "0x100000"]],
+                "queues": [{"index": 0, "max_size": 2, "size": 2, "desc": "0x1000",
+                            "driver": "0x1080", "device": "0x2000"}]}
+
+    @staticmethod
+    def _wstep(avail_idx, ring, used, dirty):
+        # Two 64-byte device-writable buffers, descriptors 0 and 1.
+        return {"type": "split", "queue": 0, "avail_flags": 0, "avail_idx": avail_idx,
+                "used_event": 0,
+                "descs": [{"idx": 0, "addr": "0x10000", "len": 64, "flags": "0x2", "next": 0},
+                          {"idx": 1, "addr": "0x11000", "len": 64, "flags": "0x2", "next": 0}],
+                "avail_ring": [{"slot": s, "head": h} for s, h in ring],
+                "dirty": [list(d) for d in dirty],
+                "used": [{"id": i, "len": n} for i, n in used], "irq": True}
+
+    def test_batch_reports_first_violation_and_continues(self):
+        # One step completes an oversized buffer and then a second one, valid or also
+        # oversized; the step reports the first violation, and the next step, reusing both
+        # slots, must be clean.
+        for second_len in (64, 200):
+            with self.subTest(second_len=second_len):
+                recs = [self._split_hdr(),
+                        self._wstep(2, [(0, 0), (1, 1)], [(0, 100), (1, second_len)],
+                                    [("0x10000", 64), ("0x11000", 64)]),
+                        self._wstep(4, [(0, 0), (1, 1)], [(0, 64), (1, 64)],
+                                    [("0x10000", 64), ("0x11000", 64)])]
+                _rc, res, _p = self._audit(f"used_len_batch_{second_len}.jsonl", recs, rc=1)
+                found = [(f["line"], f["actor"], f["reason"]) for f in res["findings"]]
+                self.assertEqual(found, [(2, "device", "used_len_exceeds_writable_cap")])
+                f = res["findings"][0]
+                self.assertEqual((f["used_id"], f["used_len"], f["writable_cap"]),
+                                 (0, 100, 64))
+
+    def test_impossible_batch_is_still_rejected(self):
+        # Two buffers published, three completions: head 0 cannot complete twice. The
+        # oversized first completion must not let the step through.
+        recs = [self._split_hdr(),
+                self._wstep(2, [(0, 0), (1, 1)], [(0, 65), (1, 0), (0, 0)], [])]
+        _rc, res, _p = self._audit("used_len_impossible.jsonl", recs, rc=1)
+        self.assertEqual([(f["line"], f["reason"]) for f in res["findings"]],
+                         [(2, "unpopped_or_dup_used_id")])
+
+    def test_stray_write_with_oversized_len_keeps_notification_state(self):
+        # The oversized completion also writes past its buffer. The step reports the stray
+        # write ahead of the length error, and its completion must still count as notified
+        # (the step sent an IRQ), so the following idle step needs none.
+        first = self._wstep(1, [(0, 0)], [(0, 65)], [("0x10000", 65)])
+        idle = {"type": "split", "queue": 0, "avail_idx": 1, "used": [], "dirty": [],
+                "irq": False}
+        _rc, res, _p = self._audit("used_len_stray.jsonl",
+                                   [self._split_hdr(), first, idle], rc=1)
+        self.assertEqual([(f["line"], f["reason"]) for f in res["findings"]],
+                         [(2, "dirty_outside_writable")])
+
+    def test_stray_write_keeps_notification_state(self):
+        # A stray write with a valid used len: the step is still committed, so the
+        # following idle step reports no missed notification.
+        first = self._wstep(1, [(0, 0)], [(0, 64)], [("0x10000", 65)])
+        idle = {"type": "split", "queue": 0, "avail_idx": 1, "used": [], "dirty": [],
+                "irq": False}
+        _rc, res, _p = self._audit("stray.jsonl", [self._split_hdr(), first, idle], rc=1)
+        self.assertEqual([(f["line"], f["reason"]) for f in res["findings"]],
+                         [(2, "dirty_outside_writable")])
+
+    def test_oversized_len_does_not_hide_stray_write_in_batch(self):
+        # One step has both errors: completion 0 reports an oversized len, and the step's
+        # writes include a range outside both writable buffers (inside guest RAM). Writes are
+        # recorded per step, not per completion; the stray write is reported.
+        first = self._wstep(2, [(0, 0), (1, 1)], [(0, 65), (1, 16)],
+                            [("0x11000", 16), ("0x40000", 4)])
+        _rc, res, _p = self._audit("stray_batch.jsonl", [self._split_hdr(), first], rc=1)
+        self.assertEqual([(f["line"], f["reason"]) for f in res["findings"]],
+                         [(2, "dirty_outside_writable")])
+
+    def test_packed_stray_write_keeps_notification_state(self):
+        # A 65-byte write into a 64-byte buffer, reported with a valid (64) or an oversized
+        # (65) used len: the stray write is reported and the following idle step needs no
+        # notification.
+        hdr = {"type": "header", "format": "lv-trace-v1", "transport": "pci",
+               "device_features": "0x500000000", "driver_features": "0x500000000",
+               "ram": [["0x0", "0x100000"]],
+               "queues": [{"index": 0, "max_size": 2, "size": 2, "desc": "0x1000",
+                           "driver": "0x2000", "device": "0x3000", "layout": "packed"}]}
+        idle = {"type": "packed", "queue": 0, "event_off_wrap": 0, "event_flags": 0,
+                "descs": [], "dirty": [], "used": [], "irq": False}
+        for used_len in (64, 65):
+            with self.subTest(used_len=used_len):
+                first = {"type": "packed", "queue": 0, "event_off_wrap": 0, "event_flags": 0,
+                         "descs": [{"slot": 0, "addr": "0x10000", "len": 64, "id": 0,
+                                    "flags": "0x82"}],
+                         "dirty": [["0x10000", 65]], "used": [{"id": 0, "len": used_len}],
+                         "irq": True}
+                _rc, res, _p = self._audit(f"packed_stray_{used_len}.jsonl",
+                                           [hdr, first, idle], rc=1)
+                self.assertEqual([(f["line"], f["reason"]) for f in res["findings"]],
+                                 [(2, "dirty_outside_writable")])
+
+
 class RobustnessTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

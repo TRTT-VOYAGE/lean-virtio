@@ -1258,14 +1258,25 @@ def stepInspectorSession
               else
                 popUntilHead f (popsUsed + 1) target st1 fault1
 
+      -- A used element whose `len` exceeds its buffer's writable capacity does not stop the
+      -- step: the device did return the buffer, so the completion is applied and the rest of
+      -- the step is checked and committed as usual, keeping the session in step with the ring
+      -- (otherwise later steps report faults that never happened, e.g.
+      -- `avail_jump_beyond_queue_size`). The first such violation becomes the step's verdict,
+      -- unless a write falls outside the authorized buffers.
+      -- This holds only when the batch can be reconstructed: an unknown or duplicate used id
+      -- (or, for split rings, a batch consuming more than was published) still rejects the
+      -- step, leaving the queue cursors and in-flight requests unchanged (the step's shadow
+      -- table updates and latch flags are kept, as for any rejected step).
       let rec processUsedObs
           : List (Nat × Nat) → SplitDevState → Option (QueueFaultReason × UInt8) → Nat →
-              List GuestRange → (UInt32 × UInt32 × UInt32) → UInt16 →
+              List GuestRange → (UInt32 × UInt32 × UInt32) → UInt16 → Option SessionStepVerdict →
               Except SessionStepVerdict
-                (SplitDevState × Option (QueueFaultReason × UInt8) × List GuestRange × (UInt32 × UInt32 × UInt32) × UInt16)
-        | [], curSt, curFault, _, authWRev, lastStats, popClause =>
-          .ok (curSt, curFault, authWRev.reverse, lastStats, popClause)
-        | (uid, ulen) :: rest, curSt, curFault, popsUsed, authWRev, _, popClause =>
+                (SplitDevState × Option (QueueFaultReason × UInt8) × List GuestRange × (UInt32 × UInt32 × UInt32) × UInt16 ×
+                 Option SessionStepVerdict)
+        | [], curSt, curFault, _, authWRev, lastStats, popClause, lenErr =>
+          .ok (curSt, curFault, authWRev.reverse, lastStats, popClause, lenErr)
+        | (uid, ulen) :: rest, curSt, curFault, popsUsed, authWRev, _, popClause, lenErr =>
           if uid >= cfg.size then
             .error {
               outcome := .safetyOrContractBug, needsReset := obsNeedsReset, fault := 13, obligation := .may,
@@ -1287,13 +1298,14 @@ def stepInspectorSession
                 reason := "unpopped_or_dup_used_id" }
             | some req =>
               let wCapU32 := clampNatToU32 req.writableCap
-              if ulen > req.writableCap then
-                .error {
+              let lenErr' : Option SessionStepVerdict :=
+                if lenErr.isSome || ulen <= req.writableCap then lenErr
+                else some {
                   outcome := .safetyOrContractBug, needsReset := obsNeedsReset, fault := 15, obligation := .may,
                   err := 32, clauses := (22, 6, 63, 51),
                   usedId := clampNatToU32 uid, usedLen := clampNatToU32 ulen, writableCap := wCapU32,
                   reason := "used_len_exceeds_writable_cap" }
-              else
+              do
                 let inOrdFault :=
                   if !latchedViol && cfg.features.inOrder &&
                       (stAfterPop.inFlight.head?.map SplitInFlightReq.headIdx != some targetHead) then
@@ -1316,13 +1328,13 @@ def stepInspectorSession
                   else 8
                 processUsedObs rest stComp inOrdFault popsUsed'
                   authWRev' (clampNatToU32 uid, clampNatToU32 ulen, wCapU32)
-                  (if popClause == 29 then c0' else popClause)
+                  (if popClause == 29 then c0' else popClause) lenErr'
 
-      match processUsedObs usedObs st0 initFault 0 [] (0, 0, 0) 29 with
+      match processUsedObs usedObs st0 initFault 0 [] (0, 0, 0) 29 none with
       | .error errVerdict =>
         let sess' := { sessShadow with obsNeedsResetLatched := sess.obsNeedsResetLatched || obsNeedsReset }
         (sess', errVerdict)
-      | .ok (stAfterUsed, faultAfterUsed, completedWritable, (lastUid, lastUlen, lastWcap), c0Base) =>
+      | .ok (stAfterUsed, faultAfterUsed, completedWritable, (lastUid, lastUlen, lastWcap), c0Base, lenErr) =>
         let postPending := mod16Sub availIdx.toNat stAfterUsed.nextAvail.toNat
         if streamingMultiLap && postPending > cfg.size then
           let sess' := { sessShadow with obsNeedsResetLatched := sess.obsNeedsResetLatched || obsNeedsReset }
@@ -1342,50 +1354,49 @@ def stepInspectorSession
           let authorizedWritable := completedWritable ++ inFlWritable ++ exposedWritable
           let memConfined :=
             dirtyRanges.isEmpty || consumerAccessTraceCheckFast [] authorizedWritable dirtyOps
+          -- 5. If `usedObs` is empty and `!latchedViol`, check whether pending `avail` slot has a fault.
+          let finalSpecFault : Option (QueueFaultReason × UInt8) :=
+            if !usedObs.isEmpty || latchedViol || faultAfterUsed.isSome then
+              faultAfterUsed
+            else if initPending > 0 && initPending ≤ cfg.size && (obsNeedsReset || pol.strictOasis) then
+              match lookupAvailSlot availRing cfg.size stAfterUsed.nextAvail with
+              | none => none
+              | some hd =>
+                if hd.toNat >= cfg.size then
+                  some (.availHeadOutOfBounds hd.toNat cfg.size, 0)
+                else
+                  match validateSessionSplitChain cfg ram pol descTable indTable hd.toNat with
+                  | .ok _ => none
+                  | .error fe => some fe
+            else
+              faultAfterUsed
+
+          -- 6. Pre-transition 3-valued notification obligation BEFORE resetting `completedSinceCheck := 0`!
+          let rawObligation := splitStatefulNotifyObligation stAfterUsed availFlags usedEvent
+          let c3 := splitNotifyClauseId cfg stAfterUsed availFlags rawObligation
+          let stPostNotify : SplitDevState :=
+            { stAfterUsed with
+              lastCheckedUsed     := stAfterUsed.nextUsed
+              completedSinceCheck := 0
+              needsReset          := stAfterUsed.needsReset || obsNeedsReset || finalSpecFault.isSome
+              faultReason         := stAfterUsed.faultReason.orElse (fun () => finalSpecFault.map Prod.fst) }
+
+          let sessNext : InspectorSession :=
+            { sessShadow with
+              dev                  := stPostNotify
+              obsNeedsResetLatched := sess.obsNeedsResetLatched || obsNeedsReset }
+
+          -- A write outside the authorized buffers is reported ahead of a used-len violation:
+          -- the stray write is the actual corruption, and an oversized `len` in the same batch
+          -- must not hide it. Either way the step is committed.
           if !memConfined then
-            let sess' :=
-              { sessShadow with
-                dev := stAfterUsed
-                obsNeedsResetLatched := sess.obsNeedsResetLatched || obsNeedsReset }
-            (sess',
+            (sessNext,
              { outcome := .safetyOrContractBug, needsReset := obsNeedsReset, fault := 0, obligation := .may,
                err := 31,
                clauses := (c0Base, 62, if usedObs.isEmpty then LV_CLAUSE_EMPTY else 22, 51),
                usedId := lastUid, usedLen := lastUlen, writableCap := lastWcap,
                reason := "dirty_outside_writable" })
           else
-            -- 5. If `usedObs` is empty and `!latchedViol`, check whether pending `avail` slot has a fault.
-            let finalSpecFault : Option (QueueFaultReason × UInt8) :=
-              if !usedObs.isEmpty || latchedViol || faultAfterUsed.isSome then
-                faultAfterUsed
-              else if initPending > 0 && initPending ≤ cfg.size && (obsNeedsReset || pol.strictOasis) then
-                match lookupAvailSlot availRing cfg.size stAfterUsed.nextAvail with
-                | none => none
-                | some hd =>
-                  if hd.toNat >= cfg.size then
-                    some (.availHeadOutOfBounds hd.toNat cfg.size, 0)
-                  else
-                    match validateSessionSplitChain cfg ram pol descTable indTable hd.toNat with
-                    | .ok _ => none
-                    | .error fe => some fe
-              else
-                faultAfterUsed
-
-            -- 6. Pre-transition 3-valued notification obligation BEFORE resetting `completedSinceCheck := 0`!
-            let rawObligation := splitStatefulNotifyObligation stAfterUsed availFlags usedEvent
-            let c3 := splitNotifyClauseId cfg stAfterUsed availFlags rawObligation
-            let stPostNotify : SplitDevState :=
-              { stAfterUsed with
-                lastCheckedUsed     := stAfterUsed.nextUsed
-                completedSinceCheck := 0
-                needsReset          := stAfterUsed.needsReset || obsNeedsReset || finalSpecFault.isSome
-                faultReason         := stAfterUsed.faultReason.orElse (fun () => finalSpecFault.map Prod.fst) }
-
-            let sessNext : InspectorSession :=
-              { sessShadow with
-                dev                  := stPostNotify
-                obsNeedsResetLatched := sess.obsNeedsResetLatched || obsNeedsReset }
-
             let c1 : UInt16 :=
               if !dirtyRanges.isEmpty then
                 if authorizedWritable.length > 1 then 3 else 6
@@ -1408,7 +1419,8 @@ def stepInspectorSession
               | some (_, sub) => if sub != 0 then sub else faultReasonSubErr (finalSpecFault.map Prod.fst)
               | none          => 0
 
-            if latchedViol then
+            if let some lenVerdict := lenErr then (sessNext, lenVerdict)
+            else if latchedViol then
               (sessNext,
                { outcome     := .driverViolationTolerated
                  needsReset  := effNeedsReset
@@ -1703,14 +1715,16 @@ def stepPackedInspectorSession
         | [], _ => none
         | r :: rs, k => if r.bufferId == bid then some k else findIndexBufferId bid rs (k + 1)
 
+      -- Used-len violations: as for split rings (see `processUsedObs`).
       let rec processPackedUsed
           : List (Nat × Nat × Option Nat) → PackedDevState → Option (QueueFaultReason × UInt8) → Nat →
-              List GuestRange → (UInt32 × UInt32 × UInt32) → UInt16 →
+              List GuestRange → (UInt32 × UInt32 × UInt32) → UInt16 → Option SessionStepVerdict →
               Except SessionStepVerdict
-                (PackedDevState × Option (QueueFaultReason × UInt8) × List GuestRange × (UInt32 × UInt32 × UInt32) × UInt16)
-        | [], curSt, curFault, _, authWRev, lastStats, popClause =>
-          .ok (curSt, curFault, authWRev.reverse, lastStats, popClause)
-        | (uid, ulen, optSlots) :: rest, curSt, curFault, popsUsed, authWRev, _, popClause =>
+                (PackedDevState × Option (QueueFaultReason × UInt8) × List GuestRange × (UInt32 × UInt32 × UInt32) × UInt16 ×
+                 Option SessionStepVerdict)
+        | [], curSt, curFault, _, authWRev, lastStats, popClause, lenErr =>
+          .ok (curSt, curFault, authWRev.reverse, lastStats, popClause, lenErr)
+        | (uid, ulen, optSlots) :: rest, curSt, curFault, popsUsed, authWRev, _, popClause, lenErr =>
           if uid >= U16_MOD then
             .error {
               outcome := .safetyOrContractBug, needsReset := obsNeedsReset, fault := 13, obligation := .may,
@@ -1733,13 +1747,14 @@ def stepPackedInspectorSession
               let req := (stAfterPop.inFlight[reqIdx]?).getD
                 { bufferId := uid, headSlot := 0, slotCount := 1, readable := [], writable := [], writableCap := 0 }
               let wCapU32 := clampNatToU32 req.writableCap
-              if ulen > req.writableCap then
-                .error {
+              let lenErr' : Option SessionStepVerdict :=
+                if lenErr.isSome || ulen <= req.writableCap then lenErr
+                else some {
                   outcome := .safetyOrContractBug, needsReset := obsNeedsReset, fault := 15, obligation := .may,
                   err := 32, clauses := (33, 38, 63, 56),
                   usedId := clampNatToU32 uid, usedLen := clampNatToU32 ulen, writableCap := wCapU32,
                   reason := "used_len_exceeds_writable_cap" }
-              else
+              do
                 -- Check `VIRTIO_F_IN_ORDER`: distinguish §2.8.8 coalesced batch vs out-of-order violation!
                 let earlierInFlight := stAfterPop.inFlight.take reqIdx
                 let earlierCompletedLater :=
@@ -1792,13 +1807,13 @@ def stepPackedInspectorSession
                   else 31
                 processPackedUsed rest stComp slotAdvFault popsUsed'
                   authWRev' (clampNatToU32 uid, clampNatToU32 ulen, wCapU32)
-                  (if popClause == 41 then c0' else popClause)
+                  (if popClause == 41 then c0' else popClause) lenErr'
 
-      match processPackedUsed usedObs st0 initFault 0 [] (0, 0, 0) 41 with
+      match processPackedUsed usedObs st0 initFault 0 [] (0, 0, 0) 41 none with
       | .error errVerdict =>
         let sess' := { sessShadow with obsNeedsResetLatched := sess.obsNeedsResetLatched || obsNeedsReset }
         (sess', errVerdict)
-      | .ok (stAfterUsed, faultAfterUsed, completedWritable, (lastUid, lastUlen, lastWcap), c0Base) =>
+      | .ok (stAfterUsed, faultAfterUsed, completedWritable, (lastUid, lastUlen, lastWcap), c0Base, lenErr) =>
         -- 4. Fast `O(#intervals)` guest-RAM write confinement audit (`consumerAccessTraceCheckFast`).
         let inFlWritable :=
           if dirtyRanges.isEmpty then []
@@ -1809,44 +1824,43 @@ def stepPackedInspectorSession
         let authorizedWritable := completedWritable ++ inFlWritable ++ exposedWritable
         let memConfined :=
           dirtyRanges.isEmpty || consumerAccessTraceCheckFast [] authorizedWritable dirtyOps
+        -- 5. If `usedObs` is empty and `!latchedViol`, check whether next Packed chain at `availCursor` faults.
+        let finalSpecFault : Option (QueueFaultReason × UInt8) :=
+          if !usedObs.isEmpty || latchedViol || faultAfterUsed.isSome then
+            faultAfterUsed
+          else if obsNeedsReset || pol.strictOasis then
+            match validateSessionPackedChain cfg ram pol packedRing packedInds false stAfterUsed.availCursor with
+            | .ok _ => none
+            | .error fe => some fe
+          else
+            faultAfterUsed
+
+        -- 6. Pre-transition 3-valued Packed notification obligation BEFORE resetting `completedSinceCheck := 0`!
+        let rawObligation := packedSessionNotifyObligation3 stAfterUsed evMode evOff
+        let c3 := packedNotifyClauseId cfg stAfterUsed evMode rawObligation
+        let stPostNotify : PackedDevState :=
+          { stAfterUsed with
+            lastCheckedUsed     := stAfterUsed.usedCursor
+            completedSinceCheck := 0
+            needsReset          := stAfterUsed.needsReset || obsNeedsReset || finalSpecFault.isSome
+            faultReason         := stAfterUsed.faultReason.orElse (fun () => finalSpecFault.map Prod.fst) }
+
+        let sessNext : InspectorSession :=
+          { sessShadow with
+            packedDev            := stPostNotify
+            obsNeedsResetLatched := sess.obsNeedsResetLatched || obsNeedsReset }
+
+        -- A write outside the authorized buffers is reported ahead of a used-len violation:
+        -- the stray write is the actual corruption, and an oversized `len` in the same batch
+        -- must not hide it. Either way the step is committed.
         if !memConfined then
-          let sess' :=
-            { sessShadow with
-              packedDev := stAfterUsed
-              obsNeedsResetLatched := sess.obsNeedsResetLatched || obsNeedsReset }
-          (sess',
+          (sessNext,
            { outcome := .safetyOrContractBug, needsReset := obsNeedsReset, fault := 0, obligation := .may,
              err := 31,
              clauses := (c0Base, 62, if usedObs.isEmpty then LV_CLAUSE_EMPTY else 37, 56),
              usedId := lastUid, usedLen := lastUlen, writableCap := lastWcap,
              reason := "dirty_outside_writable" })
         else
-          -- 5. If `usedObs` is empty and `!latchedViol`, check whether next Packed chain at `availCursor` faults.
-          let finalSpecFault : Option (QueueFaultReason × UInt8) :=
-            if !usedObs.isEmpty || latchedViol || faultAfterUsed.isSome then
-              faultAfterUsed
-            else if obsNeedsReset || pol.strictOasis then
-              match validateSessionPackedChain cfg ram pol packedRing packedInds false stAfterUsed.availCursor with
-              | .ok _ => none
-              | .error fe => some fe
-            else
-              faultAfterUsed
-
-          -- 6. Pre-transition 3-valued Packed notification obligation BEFORE resetting `completedSinceCheck := 0`!
-          let rawObligation := packedSessionNotifyObligation3 stAfterUsed evMode evOff
-          let c3 := packedNotifyClauseId cfg stAfterUsed evMode rawObligation
-          let stPostNotify : PackedDevState :=
-            { stAfterUsed with
-              lastCheckedUsed     := stAfterUsed.usedCursor
-              completedSinceCheck := 0
-              needsReset          := stAfterUsed.needsReset || obsNeedsReset || finalSpecFault.isSome
-              faultReason         := stAfterUsed.faultReason.orElse (fun () => finalSpecFault.map Prod.fst) }
-
-          let sessNext : InspectorSession :=
-            { sessShadow with
-              packedDev            := stPostNotify
-              obsNeedsResetLatched := sess.obsNeedsResetLatched || obsNeedsReset }
-
           let c1 : UInt16 :=
             if !dirtyRanges.isEmpty then 38
             else if !usedObs.isEmpty then 38
@@ -1867,7 +1881,8 @@ def stepPackedInspectorSession
             | some (_, sub) => if sub != 0 then sub else faultReasonSubErr (finalSpecFault.map Prod.fst)
             | none          => 0
 
-          if latchedViol then
+          if let some lenVerdict := lenErr then (sessNext, lenVerdict)
+          else if latchedViol then
             (sessNext,
              { outcome     := .driverViolationTolerated
                needsReset  := effNeedsReset
